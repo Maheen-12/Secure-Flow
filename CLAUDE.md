@@ -1,0 +1,86 @@
+# SecureFlow: guide for Claude Code
+
+## What this project is
+SecureFlow is a final year project (SZABIST Karachi, two students: Syed Munsif and Maheen Arshad, advisor Muhammad Ahsan). It is a VS Code extension plus a Python engine that finds security problems in **Python Flask** apps. It targets two problem classes: **Broken Access Control** and **Unsafe Input Handling**. Full background: `docs/01-project-brief.md`. Full requirements: `docs/reference/SecureFlow_SRS.pdf`.
+
+The long-term idea: the engine reads the code (static analysis), then a Docker sandbox attacks a disposable copy of the app to prove each suspect. A problem is called *confirmed* only when a live test proved it.
+
+## Where we are now: FYP-1 final (after the midterm evaluation)
+The midterm slice below is done and evaluated. For the FYP-1 final the work is split:
+- **Maheen** builds the unsafe input rules with taint tracking (`sql_injection`, `command_injection`, `path_traversal`, `template_injection`; SRS CODE-6) and the agreed new exposed secrets rules (`hardcoded_secret`, `env_file_not_ignored`, a new `exposed_secret` problem class). Design, lessons and checklist: `docs/12-handover-fyp1-final.md`. Step-by-step prompts: `docs/13-claude-code-prompts.md`.
+- **Munsif** builds the database side (scope to be agreed; `docs/05-database.sql`, SRS 4.12). SQLite storage and scan history are therefore allowed for that work only.
+- The exposed secrets rules are not in SRS 1.0; they were agreed by the team and need an SRS change log line. The schema change they need (`docs/04-findings.schema.json`) must be agreed by both students before merging.
+- Everything in the "Do not build yet" list below that is not named here still needs asking first.
+
+### Midterm slice (done)
+**Build only this, nothing more** (details and acceptance checks in `docs/02-midterm-scope.md`):
+1. A Python engine run from the command line: `python engine/main.py <project_folder>` prints findings as JSON.
+2. The engine finds Flask routes, detects their login protections, and flags routes with **no login check** (rules in `docs/03-detection-rules.md`).
+3. The VS Code extension runs the engine on the open folder and shows the flagged routes (underlines, results list, status bar).
+4. Every result is labelled **Unconfirmed**. There is no Docker in this phase.
+
+**Do not build yet** unless the user says the phase has changed: Docker or any sandbox, live tests, fix suggestions, report export, scan history UI, SQLite storage, first-run setup, test setup screen, AI features, other frameworks, other databases. If a request needs one of these, say so and ask first.
+
+## Repository layout
+```
+secureflow/
+  CLAUDE.md
+  docs/               project documents (read these first)
+  engine/             Python engine (static analysis)
+    main.py           command-line entry point
+    secureflow/       package: routes.py, protections.py, rules.py, public_routes.py,
+                      public_content.py, developer_marks.py, role_check.py,
+                      ownership_check.py, constants.py
+    tests/            pytest tests
+  extension/          VS Code extension (TypeScript, esbuild)
+  corpus/             test Flask apps with ground truth (made by Maheen)
+```
+If the real layout differs (for example the extension was generated at the repo root), adapt and tell the user once. Do not reorganise without asking.
+
+## Technical decisions (already made)
+- Extension: TypeScript, bundled with esbuild. It runs the engine as a child process and reads its JSON from standard output.
+- Engine: Python 3.10+, standard library only for the midterm (use `ast`). Add a dependency only if truly needed, and ask first. Tests with `pytest`.
+- The contract between engine and extension is `docs/04-findings.schema.json`. Validate engine output against it in tests. Do not change the contract without telling the user.
+- Static analysis never executes the scanned project's code.
+- Never send code or results to any online service.
+
+## Rules for how to work with this user
+- The user is a student who is learning. After each change, explain in two or three plain sentences what the code does and why. Avoid jargon, or explain it.
+- Work in **small steps**. One step at a time, run it, show the result, then continue. Do not generate the whole project in one go.
+- Write a small test for every detection rule using the files in `corpus/` or a tiny sample app in `engine/tests/fixtures/`.
+- Prefer **correct over clever**. A rule that finds fewer problems with few false alarms is better than one that finds many with many false alarms.
+- Keep the code simple and commented where the logic is not obvious. The user must be able to explain every rule to a panel.
+- Before editing many files, or before adding a dependency, ask.
+- Do not invent features or requirement text. If something is unclear, check `docs/` first, then ask.
+
+## Decisions made along the way
+- **Login decorator above the route decorator (decided in Step 3/4).** Flask ignores a `@login_required` placed above `@app.route`, so the route is unprotected and is flagged as `missing_login`, even if it is on the public allowlist. The explanation adds: "A @login_required sits above the route decorator, so Flask ignores it; move it below." The engine only tells the developer; rewriting the code for them is a fix suggestion (post-midterm). Rules: `docs/03-detection-rules.md`, parts 2 and 3.
+- **`finding_match_key` is not unique within one scan (noted in Step 4/5).** Routes with the same path in the same file (for example PUT, DELETE and PATCH on `/item/<id>`) share one key. The extension's results view identifies a finding by its position in the list, not by the key.
+- **Scoring matches by path, then method (decided in Step 6).** `engine/score.py` matches a finding to a ground truth entry by `url_path`, and also by HTTP method when the entry lists `http_methods`, so PUT and DELETE on the same path are scored separately.
+- **A session check must turn the visitor away (decided in Step 6).** Rule 2d counts a session user check only inside an `if` whose branch redirects, aborts, raises or returns 401/403. Just reading `session.get("user_id", 1)` is not a protection. The corpus results before and after this change are both in `docs/results-midterm.md`.
+- **The engine is packed inside the .vsix (decided in Step 7).** When packaging, `extension/copy-engine.js` copies `engine/main.py` and `engine/secureflow/*.py` into `extension/engine/` (git-ignored). The installed extension runs that copy. During F5 and tests it runs the repo's `engine/` instead, so engine edits need no repackaging.
+- **Public content rule (decided in the false-flags work, stage 2).** An unprotected route that only returns fixed, harmless content (no request data, session, user, database, files or other calls) is not flagged and is listed with `public_content:static_response`. The rule is strict: when unsure, flag. Word lists live in `engine/secureflow/constants.py`. Rules: `docs/03-detection-rules.md`, part 6.
+- **Database-backed public pages stay flagged (decided in the false-flags work).** Any database call disqualifies a route from the public content rule, even when the table is shared (a product list). Deciding whether a table is user-owned is a later, schema-aware step; FYP-2 resolves these live. In the corpus such routes go under `known_limitations` in `ground_truth.json`. Tests require them to be flagged, and `score.py` reports them apart from false alarms. Do not loosen a rule to hide them.
+- **Severity signals (decided in the false-flags work, stage 3).** A privileged word in the path or handler name, or a group (Blueprint, else first path segment) of at least 3 counted routes with at least 60% protected, makes a flagged route High and adds one sentence to its explanation. Signals never add or remove findings. Rules: `docs/03-detection-rules.md`, part 7.
+- **Developer-marked public routes (decided after the midterm extension, Stage 4).** A `# secureflow: public` comment directly above a route's decorators, or a path pattern in `<project>/.secureflow/route_decisions.json` (`{"public_routes": [...]}`, `*` = one path part), stops the missing-login rule from flagging that route. The route is listed with `developer_marked:comment` or `developer_marked:decisions_file`. A misplaced login decorator still wins over a mark; marked routes are not counted as protected neighbours; a broken decisions file is ignored as a whole and listed in `files_skipped`. A mark only answers the missing-login question. No marks are added to the corpus. Rules: `docs/03-detection-rules.md`, part 8. The extension writes the comment when the developer clicks "Mark this route as public" (lightbulb or results view), one route at a time, then rescans; this is the only place it edits the developer's files, and it refuses if the file changed since the scan (`extension/src/markPublic.ts`, `markComment.ts`).
+- **Missing role check rule (decided after the midterm extension).** A login-protected route whose path, handler name or Blueprint variable name contains `admin`, `superuser` or `moderator` is flagged as `missing_role_check` (High) when no role decorator, no inline `if <role test>: <turn away>` and no role `before_request` hook is found. Unprotected routes stay `missing_login` only. `score.py` now checks both types and matches a finding to an entry by problem type too. The extension groups findings by type and counts "suspects". Rules: `docs/03-detection-rules.md`, part 9; code: `engine/secureflow/role_check.py`.
+- **Missing ownership check rule (decided with the IDOR work).** A login-protected route is flagged as `missing_ownership_check` (High) when its handler runs a `SELECT`, `UPDATE` or `DELETE` through `.execute(...)` on a user-owned table (the users table, or a table with an owner column such as `user_id` or a `REFERENCES users` column, read from CREATE TABLE text in the project's Python strings and `.sql` files) with a visitor-chosen value (URL variable, `request.args/form/values/json`), and nothing ties it to the logged-in user (no session or `current_user` value in the query, no `if <owner> != <user>: <turn away>`, no `@owner...` decorator). Unknown tables and ORM queries are not looked at yet. Rules: `docs/03-detection-rules.md`, part 10; code: `engine/secureflow/ownership_check.py`. In `engine/tests/fixtures/mini_corpus` the "not checked yet" example is now `sql_injection`.
+- **Class-based routes (decided after scanning an outside Flask-Smorest project).** `@bp.route` on a `MethodView` class becomes one route per `get`/`post`/`put`/`delete`/`patch` method, each with the method's own decorators plus the class `decorators` list. Rules that read a handler name use the class name (`rules.route_name`). Decorators on the class itself protect nothing and are not reported as misplaced. `add_url_rule(..., view_func=X.as_view(...))` still gives one route per class. Fixture: `engine/tests/fixtures/class_view_app`. Rules: `docs/03-detection-rules.md`, part 1.
+- **Corpus additions by Claude.** `app_01_ecommerce` `GET /catalog` (known limitation), `app_01_ecommerce` `GET /orders/export` and `app_04_blog` `GET /users` (should_flag) were added for this work, not by Maheen. Both are marked with comments in the apps and noted in `corpus/README.md`.
+
+## Words that must be used consistently
+- **Suspect**: a place in the code that looks like a problem and has not been tested.
+- **Unconfirmed**: a suspect from a code-only scan. This is the only status the midterm engine produces.
+- **Confirmed**: proven by a live test (FYP-2 only). It means an attack demonstrably had impact: private data came back, or existing data changed. A route that is merely reachable without login is NOT a confirmed problem.
+- **Reachable is not the same as vulnerable.** A route anyone can open may be public on purpose. Being reachable without login makes a route a suspect worth asking about ("open route, is this intended?"), not a proven problem. The full design for FYP-2 is in `docs/08-verification-design.md`.
+- **Finding**: a suspect with its status and explanation.
+
+## Commands
+- Run the engine: `python engine/main.py corpus/app_01_*/` (or any Flask folder)
+- Engine tests: `cd engine && python -m pytest`
+- Score against the corpus: `python engine/score.py corpus/` (prints the table for `docs/results-midterm.md`)
+- Extension: open `extension/` in VS Code and press F5 to launch the Extension Development Host. Build with `npm run compile` (check `package.json` for the exact scripts).
+- Package: `npx vsce package`
+
+## Definition of done for the midterm
+See the checklist at the end of `docs/02-midterm-scope.md`.
